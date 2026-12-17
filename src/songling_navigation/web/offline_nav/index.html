@@ -78,7 +78,7 @@
           </div></label
         >
         <p class="hint">
-          导航至少 0.65 米，包含车身半径。原地图的障碍物和未知区域始终禁行。
+          安全距离包含车身半径，应用地图时按车辆配置检查。原图障碍和未知区域始终禁行。
         </p>
         <button id="mask" class="full">保存并预览通行范围</button>
         <label class="check"
@@ -202,7 +202,9 @@
         模式启动后，下方显示接口状态。
       </p>
       <pre id="ros-status">当前为离线编辑模式</pre>
-      <h3>接实车：现有底盘、激光雷达、GPS 定位</h3>
+      <h3>美信双驱大车</h3>
+      <p class="hint">双击工作区中的 start_navigation.sh 可查看底盘反馈与定位。大车只读模式不发送电机指令。没有定位时，可单独运行 ./start_navigation.sh --preview 进行样例规划。</p>
+      <h3>Hunter 小车专用</h3>
       <p class="hint">
         在小车 / Jetson 终端执行，先停止原网页服务和原导航
         launch，以免端口或节点重复。

@@ -3,26 +3,34 @@ from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
-    ExecuteProcess,
     LogInfo,
+    OpaqueFunction,
 )
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import FileContent, LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+from launch_ros.substitutions import FindPackageShare
 from ament_index_python.packages import get_package_share_directory
+
+
+def validate_mxes(context):
+    if not LaunchConfiguration('mxes_interface').perform(context):
+        return
+    if (IfCondition(LaunchConfiguration('use_hunter_base')).evaluate(context)
+            or not IfCondition(LaunchConfiguration('use_offline_map')).evaluate(context)
+            or IfCondition(LaunchConfiguration('offline_enable_motion')).evaluate(context)):
+        raise ValueError('MXES 联调要求关闭 Hunter、启用离线地图并关闭运动')
+
 
 def generate_launch_description():
     pkg_dir = get_package_share_directory('songling_navigation')
-    
-    # ==========================================
-    # 🌟 新增核心：读取 URDF 机器人描述文件
-    # ==========================================
-    urdf_path = os.path.join(pkg_dir, 'urdf', 'songling.urdf')
-    with open(urdf_path, 'r') as infp:
-        robot_desc = infp.read()
-    
+    use_hunter_base = LaunchConfiguration('use_hunter_base')
+    robot_desc = ParameterValue(
+        FileContent(LaunchConfiguration('robot_description_file')), value_type=str
+    )
+
     return LaunchDescription([
         DeclareLaunchArgument('gps_port', default_value='/dev/wheeltec_gnss',
                               description='GPS serial device'),
@@ -30,6 +38,14 @@ def generate_launch_description():
                               description='GPS serial baud rate'),
         DeclareLaunchArgument('use_offline_map', default_value='False',
                               description='Use the local annotation workbench and constrained Nav2'),
+        DeclareLaunchArgument(
+            'use_hunter_base', default_value='True',
+            description='Start the Hunter chassis driver. Set false for bench setup or an external base driver.',
+        ),
+        DeclareLaunchArgument(
+            'robot_description_file', default_value=os.path.join(pkg_dir, 'urdf', 'songling.urdf'),
+            description='URDF file with the vehicle sensor frames and mounting offsets.',
+        ),
         DeclareLaunchArgument('use_lidar', default_value=PythonExpression([
             "'False' if '", LaunchConfiguration('use_offline_map'),
             "'.lower() == 'true' else 'True'",
@@ -37,6 +53,14 @@ def generate_launch_description():
         DeclareLaunchArgument('offline_map', default_value='', description='Original map YAML in the GPS map frame'),
         DeclareLaunchArgument('offline_store', default_value=os.path.expanduser('~/.local/share/songling/offline_maps/xidian_hangzhou_lvxuelu177')),
         DeclareLaunchArgument('offline_enable_motion', default_value='False'),
+        DeclareLaunchArgument('mxes_interface', default_value='',
+                              description='SocketCAN interface for read-only MXES feedback'),
+        DeclareLaunchArgument('start_gps_driver', default_value='True'),
+        OpaqueFunction(function=validate_mxes),
+        DeclareLaunchArgument(
+            'offline_params_file', default_value=os.path.join(pkg_dir, 'config', 'offline_nav2.yaml'),
+            description='Nav2 parameter file for offline map navigation.',
+        ),
         DeclareLaunchArgument('offline_host', default_value='127.0.0.1'),
         DeclareLaunchArgument('offline_port', default_value='8080'),
         DeclareLaunchArgument(
@@ -52,22 +76,28 @@ def generate_launch_description():
         # ==========================================
         # 1. 底盘
         # ==========================================
-        LogInfo(msg="\n🟢 [1/8] 启动模块: AgileX Hunter SE 底盘驱动..."),
+        LogInfo(msg="\n🟢 [1/8] 启动模块: AgileX Hunter SE 底盘驱动...",
+                condition=IfCondition(use_hunter_base)),
+        LogInfo(msg="\n[1/8] 跳过 Hunter 底盘驱动。",
+                condition=UnlessCondition(use_hunter_base)),
         IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(get_package_share_directory('hunter_base'), 'launch', 'hunter_base.launch.py')
-            )
+            PythonLaunchDescriptionSource(PathJoinSubstitution([
+                FindPackageShare('hunter_base'), 'launch', 'hunter_base.launch.py',
+            ])),
+            condition=IfCondition(use_hunter_base),
         ),
         
         # ==========================================
         # 2. GPS驱动
         # ==========================================
-        LogInfo(msg="\n🛰️ [2/8] 启动模块: 轮趣双天线 RTK GPS..."),
+        LogInfo(msg="\n🛰️ [2/8] 启动模块: 轮趣双天线 RTK GPS...",
+                condition=IfCondition(LaunchConfiguration('start_gps_driver'))),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 os.path.join(get_package_share_directory('wheeltec_gps_driver'), 'launch',
                             'wheeltec_dual_rtk_driver_nmea.launch.py')
             ),
+            condition=IfCondition(LaunchConfiguration('start_gps_driver')),
             launch_arguments={
                 'port': LaunchConfiguration('gps_port'),
                 'baud': LaunchConfiguration('gps_baud'),
@@ -80,9 +110,9 @@ def generate_launch_description():
         LogInfo(msg="\n🛸 [3/8] 启动模块: 宇树 3D 激光雷达...",
                 condition=IfCondition(LaunchConfiguration('use_lidar'))),
         IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(get_package_share_directory('unitree_lidar_ros2'), 'launch.py')
-            ),
+            PythonLaunchDescriptionSource(PathJoinSubstitution([
+                FindPackageShare('unitree_lidar_ros2'), 'launch.py',
+            ])),
             condition=IfCondition(LaunchConfiguration('use_lidar')),
         ),
         
@@ -237,6 +267,8 @@ def generate_launch_description():
                 'map': LaunchConfiguration('offline_map'),
                 'store': LaunchConfiguration('offline_store'),
                 'enable_motion': LaunchConfiguration('offline_enable_motion'),
+                'params_file': LaunchConfiguration('offline_params_file'),
+                'mxes_interface': LaunchConfiguration('mxes_interface'),
                 'host': LaunchConfiguration('offline_host'),
                 'port': LaunchConfiguration('offline_port'),
                 'odom_topic': '/odometry/local',

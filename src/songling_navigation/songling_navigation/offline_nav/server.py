@@ -372,9 +372,11 @@ def main():
         server.shutdown()
         server.server_close()
         if node:
-            node.stop()
-            node.destroy_node()
+            # SIGINT can invalidate the publisher before spin() returns.
+            if rclpy.ok():
+                node.stop()
             executor.shutdown()
+            node.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()
 

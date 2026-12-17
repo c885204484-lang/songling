@@ -1,0 +1,5 @@
+# Measured body dimensions: 1.90 m long and 1.20 m wide.
+# Planning reference is the body centre. Measure the actual base_link offset
+# before reusing the footprint for physical motion.
+footprint: [[-0.95, -0.60], [-0.95, 0.60], [0.95, 0.60], [0.95, -0.60]]
+clearance_m: 1.30

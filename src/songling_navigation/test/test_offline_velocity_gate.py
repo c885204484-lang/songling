@@ -61,6 +61,7 @@ def state():
     return SimpleNamespace(
         demo=True,
         motion=True,
+        minimum_clearance_m=0.65,
         chassis=None,
         chassis_seen=0.0,
         stop_reason='',
@@ -84,6 +85,20 @@ def state():
 
 def test_fresh_safe_command_can_pass():
     assert NavigationBridge.velocity_block_reason(state()) == ""
+
+
+def test_vehicle_clearance_applies_to_laser_and_map_boundary():
+    data = ticking_state()
+    data.scan_points = [[0.0, 1.0]]
+    assert NavigationBridge.velocity_block_reason(data) == ""
+    data.minimum_clearance_m = 1.30
+    assert NavigationBridge.velocity_block_reason(data) == "预测轨迹遇到激光障碍"
+
+    data.busy = False
+    data.app.model = MapModel.demo()
+    data.app.project = data.app.model.empty_project()
+    with pytest.raises(ValueError, match="至少 1.30 米"):
+        NavigationBridge.dispatch(data, "apply", {})
 
 
 @pytest.mark.parametrize("gear", [2, 4, 6])

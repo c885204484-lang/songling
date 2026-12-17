@@ -450,9 +450,10 @@ window.addEventListener("keydown", (e) => {
 });
 $("clearance").onchange = () => {
   const n = Number($("clearance").value);
-  if (!Number.isFinite(n) || n < 0 || n > 5) {
+  const minimum = runtime.minimum_clearance_m ?? 0;
+  if (!Number.isFinite(n) || n < minimum || n > 5) {
     $("clearance").value = project.clearance_m;
-    return notice("安全距离应在 0–5 米之间", true);
+    return notice(`安全距离应在 ${minimum.toFixed(2)}–5 米之间`, true);
   }
   checkpoint();
   project.clearance_m = n;
@@ -534,7 +535,7 @@ for (const [id, path, payload] of [
 $("cancel").onclick = async () => {
   try {
     await api("/api/cancel", {});
-    notice("已请求取消，正在停止小车");
+    notice(runtime.motion_enabled ? "已请求取消，正在停止小车" : "已请求取消规划");
   } catch (e) {
     notice(e.message, true);
   }
@@ -606,18 +607,22 @@ async function loadState(state) {
   project = state.project;
   revision = state.revision;
   runtime = state.runtime;
+  const minimum = runtime.minimum_clearance_m ?? 0;
+  $("clearance").min = minimum;
+  const raisedClearance = project.clearance_m < minimum;
+  if (raisedClearance) project.clearance_m = minimum;
   history = [];
   draft = [];
   maskImage = null;
   $("show-mask").checked = false;
-  dirty = false;
+  dirty = raisedClearance;
   obstacles = [];
   goal = { x: 0, y: 0, yaw: 0 };
   goalSet = false;
   $("goal-x").value = "";
   $("goal-y").value = "";
   $("goal-yaw").value = "0";
-  $("dirty").textContent = "已保存";
+  $("dirty").textContent = dirty ? "车身边距已调整，待保存" : "已保存";
   renderStorage(state.storage);
   baseImage = await loadImage("/api/map.png?t=" + Date.now());
   renderLists();
@@ -653,6 +658,8 @@ function renderRuntime() {
       ? (connection.lidar_enabled === false ? "ROS 2 · 无雷达 · 定位已接收" : "ROS 2 · 定位已接收")
       : "ROS 2 · 等待定位"
     : "本地离线模式";
+  $("navigate").disabled = $("route").disabled = !runtime.motion_enabled;
+  $("cancel").textContent = connection.mxes_interface ? "取消规划" : "取消导航 / 停止";
   $("nav-status").textContent = runtime.navigation || "服务未连接";
   $("nav-message").textContent = runtime.message || "";
   $("sensor-status").textContent = ros

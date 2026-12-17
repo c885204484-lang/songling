@@ -1,5 +1,7 @@
 # 松灵无人车 ROS 2 工作空间
 
+> **美信双驱差速大车**请先看[交接与标定说明](PROJECT_HANDOVER.md)。双击 `start_navigation.sh` 默认打开只读联调，使用实车 USB-CAN 接口 `can0` 和 500 kbit/s。没有定位时可运行 `./start_navigation.sh --preview` 查看样例路线。下文的 Hunter 底盘指令仅适用于原小车。
+
 这是一个面向 **AgileX Hunter SE** 无人车的 ROS 2 工作空间。项目将底盘、双天线 RTK、宇树激光雷达、RGB-D 相机与 YOLO 感知接入 ROS 2，并通过 `robot_localization` 与 Nav2 提供建图、定位和导航能力。
 
 工作空间中的 `build/`、`install/` 与 `log/` 是 `colcon` 的构建产物；日常开发主要阅读和修改 `src/`。

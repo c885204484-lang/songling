@@ -1,0 +1,11 @@
+# MX_CAN-SV3.03-1, section 2.3. Extended feedback ID, 500 kbit/s by default.
+feedback_id: 0x1801E001
+# Keep null until wheel dimensions, reduction and both directions are measured.
+# Replace null with the mapping below to publish measured /odom.
+geometry: null
+#   track_m:
+#   wheel_diameter_m:
+#   motor_turns_per_wheel_turn:
+#   left_motor:             # 1 or 2
+#   m1_forward_sign:        # 1 or -1
+#   m2_forward_sign:        # 1 or -1

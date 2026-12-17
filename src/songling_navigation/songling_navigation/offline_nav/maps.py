@@ -14,6 +14,7 @@ import yaml
 
 MAX_CELLS = 4_000_000
 MAX_NAV_CELLS = 2 * MAX_CELLS
+DEFAULT_CLEARANCE_M = 0.65
 
 
 def finite(value):
@@ -156,7 +157,7 @@ class MapModel:
         return dict(
             schema_version=1,
             map=self.metadata(),
-            clearance_m=0.65,
+            clearance_m=DEFAULT_CLEARANCE_M,
             drivable=[],
             forbidden=[],
             waypoints=[],

@@ -510,9 +510,10 @@ window.addEventListener("keydown", (e) => {
 });
 $("clearance").onchange = () => {
   const n = Number($("clearance").value);
-  if (!Number.isFinite(n) || n < 0 || n > 5) {
+  const minimum = runtime.minimum_clearance_m ?? 0;
+  if (!Number.isFinite(n) || n < minimum || n > 5) {
     $("clearance").value = project.clearance_m;
-    return notice("安全距离应在 0–5 米之间", true);
+    return notice(`安全距离应在 ${minimum.toFixed(2)}–5 米之间`, true);
   }
   checkpoint();
   project.clearance_m = n;
@@ -690,7 +691,7 @@ $("mission-direct").onclick = navigationAction(async () => {
 async function stopNavigation() {
   try {
     await api("/api/cancel", {});
-    notice("已请求取消，正在停止小车");
+    notice(runtime.motion_enabled ? "已请求取消，正在停止小车" : "已请求取消规划");
   } catch (e) {
     notice(e.message, true);
   }
@@ -767,18 +768,22 @@ async function loadState(state) {
   project = state.project;
   revision = state.revision;
   runtime = state.runtime;
+  const minimum = runtime.minimum_clearance_m ?? 0;
+  $("clearance").min = minimum;
+  const raisedClearance = project.clearance_m < minimum;
+  if (raisedClearance) project.clearance_m = minimum;
   history = [];
   draft = [];
   maskImage = null;
   $("show-mask").checked = false;
-  dirty = false;
+  dirty = raisedClearance;
   obstacles = [];
   goal = { x: 0, y: 0, yaw: 0 };
   goalSet = false;
   $("goal-x").value = "";
   $("goal-y").value = "";
   restoreGoal();
-  $("dirty").textContent = "已保存";
+  $("dirty").textContent = dirty ? "车身边距已调整，待保存" : "已保存";
   renderStorage(state.storage);
   baseImage = await loadImage("/api/map.png?t=" + Date.now());
   renderLists();
@@ -897,9 +902,13 @@ window.addEventListener("beforeunload", (e) => {
 });
 try {
   await loadState(await api("/api/state"));
-  notice(project.drivable.length
-    ? "地图已载入。选择终点后规划路径，确认后开始导航"
-    : "请先绘制可行驶区域，再点击“应用地图”");
+  if (dirty) {
+    notice(`已按车身调整边距至 ${project.clearance_m.toFixed(2)} 米，点击“应用地图”后保存`);
+  } else {
+    notice(project.drivable.length
+      ? "地图已载入。应用地图后选择终点并规划路径"
+      : "请先绘制可行驶区域，再点击“应用地图”");
+  }
   poll();
 } catch (e) {
   notice(e.message, true);
@@ -1027,21 +1036,31 @@ for (let i = 0; i < 2; i++) $("destination-" + i).onclick = action(async () => {
   requireSavedMap();
   if (project.waypoints.length >= 200) throw new Error("加上终点最多 200 个目标");
   await api("/api/plan", navigationPayload());
-  notice(`正在规划：依次经过 ${project.waypoints.length} 个途径点 →「${p.name}」；点击“开始导航”后行驶`);
+  notice(`正在规划：依次经过 ${project.waypoints.length} 个途径点 →「${p.name}」`);
 });
 function renderConsole() {
   const chassis = runtime.chassis || {}, simulated = runtime.connection?.simulated;
-  const wheelMissing = runtime.wheel_odometry?.required && runtime.wheel_odometry.ready === false;
-  const fresh = Number.isFinite(chassis.age_s) && chassis.age_s <= 1;
+  const mxes = runtime.connection?.mxes_interface;
+  const wheelMissing = !mxes && runtime.wheel_odometry?.required && runtime.wheel_odometry.ready === false;
+  const fresh = Number.isFinite(chassis.age_s) && chassis.age_s <= (mxes ? 0.5 : 1);
   const status = (id, text, ok) => {
     $(id).textContent = text;
     $(id).className = ok ? "ok" : "warn";
   };
-  status("can-status", simulated ? "CAN：仿真" : fresh ? "CAN：反馈正常" : "CAN：无有效反馈", fresh || simulated);
-  status("rc-status", simulated ? "遥控档位：仿真" : !fresh ? "遥控档位：未知" : chassis.control_mode === 1 ? "遥控档位：自动 / CAN" : "遥控档位：未到自动", simulated || (fresh && chassis.control_mode === 1));
+  if (mxes) {
+    status("can-status", fresh ? `${mxes} · MXES 已接收` : chassis.message, fresh);
+    status("rc-status", fresh ? `M1 ${chassis.m1_rpm} / M2 ${chassis.m2_rpm} rpm · ${chassis.battery_voltage} V · ${chassis.temperature_c} ℃ · ${chassis.fault_message}（${chassis.error_code}）` : "美信双驱 · 等待反馈", fresh && !chassis.error_code);
+  } else {
+    status("can-status", simulated ? "CAN：仿真" : fresh ? "CAN：反馈正常" : "CAN：无有效反馈", fresh || simulated);
+    status("rc-status", simulated ? "遥控档位：仿真" : !fresh ? "遥控档位：未知" : chassis.control_mode === 1 ? "遥控档位：自动 / CAN" : "遥控档位：未到自动", simulated || (fresh && chassis.control_mode === 1));
+  }
+  for (const id of ["navigate", "route", "speed-open"]) {
+    $(id).disabled = !runtime.motion_enabled;
+  }
+  $("cancel").textContent = mxes ? "取消规划" : "停止";
   status("pose-status", runtime.pose ? wheelMissing ? "定位已接收 / 底盘反馈中断" : "定位：正常" : "定位：未就绪", !!runtime.pose && !wheelMissing);
   status("motion-status", wheelMissing ? "运动：等待底盘反馈" : runtime.motion_enabled ? "运动：已启用" : "运动：仅规划", !!runtime.motion_enabled && !wheelMissing);
-  $("compact-status").textContent = runtime.navigation || "服务未连接";
+  $("compact-status").textContent = (mxes ? "大车只读 · " : "") + (runtime.navigation || "服务未连接");
   $("compact-message").textContent = runtime.message || "";
   $("compact-message").hidden = !runtime.message;
   if (wheelMissing) {
@@ -1049,7 +1068,7 @@ function renderConsole() {
     $("compact-message").hidden = false;
   }
   $("compact-status").title = [runtime.message, chassis.message, runtime.guard].filter(Boolean).join(" · ");
-  $("compact-pose").textContent = runtime.pose ? `小车 X ${runtime.pose.x.toFixed(2)} / Y ${runtime.pose.y.toFixed(2)} m · 车头 ${(runtime.pose.yaw * 180 / Math.PI).toFixed(1)}°` : "小车：等待实时定位";
+  $("compact-pose").textContent = runtime.pose ? `车辆 X ${runtime.pose.x.toFixed(2)} / Y ${runtime.pose.y.toFixed(2)} m · 车头 ${(runtime.pose.yaw * 180 / Math.PI).toFixed(1)}°` : "车辆：等待实时定位";
   $("compact-goal").textContent = goalSet ? `终点 X ${goal.x.toFixed(2)} / Y ${goal.y.toFixed(2)} m` : "终点：点击地图选取";
   $("compact-route").textContent = "路线：当前位置 → " +
     (project?.waypoints || []).map((wp, i) => `${i + 1}. ${waypointLabel(wp.name)}`).concat(goalSet ? "橙色终点" : "请选择终点").join(" → ");

@@ -67,8 +67,14 @@ def main(args=None):
                         driver.get_logger().warn(
                             "Value error, likely due to missing fields in the NMEA message. message was: %s. " % e)
 
+        except KeyboardInterrupt:
+            pass
         except Exception as e:
             driver.get_logger().error("Ros error: {0}".format(e))
-            GPS.close()  # Close GPS serial port
+        finally:
+            GPS.close()
     except serial.SerialException as ex:
         driver.get_logger().fatal("Could not open serial port: I/O error({0}): {1}".format(ex.errno, ex.strerror))
+    finally:
+        driver.destroy_node()
+        rclpy.try_shutdown()

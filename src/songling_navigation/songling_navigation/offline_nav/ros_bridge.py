@@ -8,6 +8,7 @@ import queue
 import time
 import threading
 import tempfile
+import yaml
 from pathlib import Path as FilePath
 
 import rclpy
@@ -30,14 +31,15 @@ from nav2_msgs.action import (
     NavigateThroughPoses,
 )
 from nav2_msgs.msg import CostmapFilterInfo, SpeedLimit
+from nav2_msgs.srv import ManageLifecycleNodes
 from sensor_msgs.msg import LaserScan, NavSatFix
 from robot_localization.srv import FromLL
-from rcl_interfaces.msg import Log
-from hunter_msgs.msg import HunterStatus
+from rcl_interfaces.msg import Log, ParameterDescriptor
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener, TransformException
 
-from .maps import finite
+from .maps import DEFAULT_CLEARANCE_M, finite
+from .mxes import DriveGeometry, FeedbackReader, FEEDBACK_TIMEOUT
 from .planner_sync import PlannerResolutionSync
 from .behavior import snapshot_navigation_trees
 from .mission import MissionJournal
@@ -101,6 +103,12 @@ class NavigationBridge(Node):
         self.app = app
         self.motion, self.demo = motion, demo
         self.use_lidar = self.declare_parameter("use_lidar", True).value
+        self.minimum_clearance_m = finite(self.declare_parameter(
+            "minimum_clearance_m", DEFAULT_CLEARANCE_M,
+            descriptor=ParameterDescriptor(read_only=True),
+        ).value)
+        if not DEFAULT_CLEARANCE_M <= self.minimum_clearance_m <= 5.0:
+            raise ValueError("车辆所需安全边距应在 0.65–5 米之间")
         self.connection = dict(
             domain_id=self.context.get_domain_id(),
             scan_topic=scan_topic,
@@ -116,7 +124,8 @@ class NavigationBridge(Node):
         # Keep sensor receipt independent of map edits and control callbacks.
         self.telemetry_group = MutuallyExclusiveCallbackGroup()
         from ament_index_python.packages import get_package_share_directory
-        tree_source = FilePath(get_package_share_directory("songling_navigation")) / "behavior_trees"
+        share = FilePath(get_package_share_directory("songling_navigation"))
+        tree_source = share / "behavior_trees"
         tree_cache = tempfile.mkdtemp(prefix="songling-navigation-bt-")
         self.behavior_trees = snapshot_navigation_trees(tree_source, tree_cache, use_lidar=self.use_lidar)
         self.position_trees = snapshot_navigation_trees(
@@ -187,7 +196,32 @@ class NavigationBridge(Node):
         self.info_pub = self.create_publisher(
             CostmapFilterInfo, "/offline_nav/filter_info", durable
         )
-        self.vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        interface = self.declare_parameter("mxes_interface", "").value
+        self.mxes = None
+        self.planner_start = None
+        if self.declare_parameter("start_planner_on_pose", False).value:
+            self.planner_start = self.create_client(
+                ManageLifecycleNodes, "/offline_lifecycle_manager/manage_nodes")
+        if interface:
+            if motion or demo:
+                raise ValueError("MXES 联调要求关闭仿真和运动输出")
+            config = yaml.safe_load((share / "config/mxes.yaml").read_text())
+            self.mxes = FeedbackReader(interface, config["feedback_id"])
+            self.connection["mxes_interface"] = interface
+            self.drive = DriveGeometry(**config["geometry"]) if config["geometry"] is not None else None
+            self.connection["wheel_calibrated"] = self.drive is not None
+            self.wheel_stamp_ns = 0
+            self.last_mxes_stamp_ns = 0
+            self.wheel_x = self.wheel_y = self.wheel_yaw = 0.0
+            if self.drive:
+                self.odom_pub = self.create_publisher(Odometry, "/odom", 10)
+            self.create_timer(0.02, self.receive_mxes, callback_group=self.telemetry_group)
+            self.vel_pub = None
+        else:
+            from hunter_msgs.msg import HunterStatus
+            self.create_subscription(HunterStatus, "/hunter_status", self.on_chassis,
+                                     qos_profile_sensor_data, callback_group=self.telemetry_group)
+            self.vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
         self.speed_limit_pub = self.create_publisher(SpeedLimit, "/offline_nav/speed_limit", durable)
         self.obstacle_pub = self.create_publisher(
             String, "/offline_nav/demo_obstacles", 1
@@ -208,8 +242,6 @@ class NavigationBridge(Node):
         self.create_subscription(NavSatFix, "/gps/fix", self.on_fix, qos_profile_sensor_data,
                                  callback_group=self.telemetry_group)
         self.create_subscription(Log, "/rosout", self.on_navigation_log, 50)
-        self.create_subscription(HunterStatus, "/hunter_status", self.on_chassis, qos_profile_sensor_data,
-                                 callback_group=self.telemetry_group)
         self.plan_client = ActionClient(
             self, ComputePathToPose, "/compute_path_to_pose"
         )
@@ -232,6 +264,7 @@ class NavigationBridge(Node):
                 mode="ros",
                 connection=dict(self.connection),
                 motion_enabled=self.motion,
+                minimum_clearance_m=self.minimum_clearance_m,
                 speed_gear_kmh=self.speed_gear_kmh,
                 busy=self.busy,
                 navigation=self.navigation,
@@ -355,7 +388,7 @@ class NavigationBridge(Node):
             return "里程计数值异常：" + o.get("detail", "请检查底盘断流及局部滤波器")
         if abs(o["v"]) > 2 or abs(o["vy"]) > .2 or abs(o["w"]) > 1:
             return f"里程计速度异常：前向 {o['v']:.2f}、横向 {o['vy']:.2f} m/s、角速度 {o['w']:.2f} rad/s"
-        if self.chassis and abs(o["v"] - self.chassis["linear_velocity"]) > .25:
+        if self.chassis and "linear_velocity" in self.chassis and abs(o["v"] - self.chassis["linear_velocity"]) > .25:
             return f"里程计与底盘速度不一致：滤波 {o['v']:.2f} / 底盘 {self.chassis['linear_velocity']:.2f} m/s"
         if (getattr(self, "odometry_waiting", False)
                 and getattr(self, "odometry_recovery_samples", 0) < 3):
@@ -408,6 +441,50 @@ class NavigationBridge(Node):
             self.stop()
         return reason
 
+    def receive_mxes(self):
+        for stamp_ns, sample in self.mxes.read():
+            age = (time.time_ns() - stamp_ns) / 1e9
+            if not 0 <= age <= FEEDBACK_TIMEOUT or stamp_ns <= self.last_mxes_stamp_ns:
+                continue
+            self.last_mxes_stamp_ns = stamp_ns
+            dt = (stamp_ns - self.wheel_stamp_ns) / 1e9
+            self.wheel_stamp_ns = stamp_ns
+            valid_velocity = self.drive is not None and not sample["error_code"]
+            if valid_velocity:
+                v, w = self.drive.body_velocity(sample["m1_rpm"], sample["m2_rpm"])
+                sample["linear_velocity"] = v
+            with self.state_lock:
+                self.chassis = sample
+                self.chassis_seen = time.monotonic() - age
+            if not valid_velocity:
+                self.wheel_stamp_ns = 0
+                continue
+            if dt <= FEEDBACK_TIMEOUT:
+                middle = self.wheel_yaw + w * dt / 2
+                self.wheel_x += v * dt * math.cos(middle)
+                self.wheel_y += v * dt * math.sin(middle)
+                self.wheel_yaw += w * dt
+            odom = Odometry()
+            odom.header.stamp = Time(nanoseconds=stamp_ns).to_msg()
+            odom.header.frame_id, odom.child_frame_id = "odom", "base_link"
+            pose = odom.pose.pose
+            pose.position.x, pose.position.y = self.wheel_x, self.wheel_y
+            pose.orientation.z = math.sin(self.wheel_yaw / 2)
+            pose.orientation.w = math.cos(self.wheel_yaw / 2)
+            odom.twist.twist.linear.x, odom.twist.twist.angular.z = v, w
+            # Only wheel velocity is used by the EKF. Pose is dead reckoning.
+            for i in range(6):
+                odom.pose.covariance[i * 7] = 1e6
+                odom.twist.covariance[i * 7] = 1e6
+            odom.twist.covariance[0] = odom.twist.covariance[7] = 0.01
+            odom.twist.covariance[35] = 0.04
+            self.odom_pub.publish(odom)
+
+    def destroy_node(self):
+        if self.mxes:
+            self.mxes.close()
+        super().destroy_node()
+
     def on_chassis(self, msg):
         age = (self.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds / 1e9
         if not -.1 <= age <= 1 or not all(math.isfinite(v) for v in
@@ -422,6 +499,14 @@ class NavigationBridge(Node):
     def chassis_block_reason(self):
         if self.demo:
             return ""
+        if getattr(self, "mxes", None):
+            if self.chassis is None or time.monotonic() - self.chassis_seen > FEEDBACK_TIMEOUT:
+                return f"{self.mxes.interface} · {self.mxes.message}"
+            if self.chassis["error_code"]:
+                return f"MXES 故障码 {self.chassis['error_code']} · {self.chassis['fault_message']}"
+            if not self.drive:
+                return "MXES 已接收反馈，等待轮速标定"
+            return "MXES 只读联调，运动关闭"
         if self.chassis is None or time.monotonic() - self.chassis_seen > 1:
             return "底盘反馈丢失：检查 CAN 激活状态、USB 连接及底盘驱动"
         if self.chassis['vehicle_state'] != 0:
@@ -504,7 +589,8 @@ class NavigationBridge(Node):
     def stop(self):
         self.cmd = Twist()
         self.cmd_seen = 0.0
-        self.vel_pub.publish(Twist())
+        if self.vel_pub is not None:
+            self.vel_pub.publish(Twist())
 
     def on_cmd(self, msg):
         self.cmd, self.cmd_seen = msg, time.monotonic()
@@ -626,9 +712,18 @@ class NavigationBridge(Node):
             with self.state_lock:
                 self.pose = dict(x=t.x, y=t.y, yaw=yaw_of(q))
                 self.pose_seen = time.monotonic() - max(0.0, stamp_age)
+            # Nav2 blocks costmap activation indefinitely without map -> base_link.
+            if self.planner_start is not None and self.planner_start.service_is_ready():
+                request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.STARTUP)
+                self.planner_start.call_async(request).add_done_callback(self.planner_started)
+                self.planner_start = None
         except (TransformException, ValueError):
             with self.state_lock:
                 self.pose = None
+
+    def planner_started(self, future):
+        if not future.cancelled() and (future.exception() or not future.result().success):
+            self.get_logger().error("规划器启动失败，请检查定位和 Nav2 日志")
 
     def tick(self):
         self.consume_scan()
@@ -697,7 +792,8 @@ class NavigationBridge(Node):
                 self.stop()
             self.guard_reason = reason or "通行"
             # Only this gate writes to the chassis velocity topic in this launch.
-            self.vel_pub.publish(Twist() if reason else command)
+            if self.vel_pub is not None:
+                self.vel_pub.publish(Twist() if reason else command)
 
     def limit_command(self):
         # Keep the steering curvature when an old controller command arrives
@@ -771,8 +867,9 @@ class NavigationBridge(Node):
                 or abs(command.linear.y) > 0.001):
             return "速度指令超过上限", 0.0
         x, y, theta = self.pose["x"], self.pose["y"], self.pose["yaw"]
-        # Circumscribed robot radius (0.52 m) + 0.13 m margin is baked into the map.
-        # The laser gate uses that same conservative disk along a 1.5 s trajectory.
+        # The map includes at least this clearance. Use the same vehicle
+        # clearance when checking the predicted trajectory against laser hits.
+        clearance_squared = self.minimum_clearance_m ** 2
         steps = 30
         if abs(v) > DEFAULT_LINEAR_LIMIT:
             steps = max(steps, math.ceil(abs(v) * PREDICTION_HORIZON / (self.active_model.resolution / 2)))
@@ -781,7 +878,7 @@ class NavigationBridge(Node):
             if not self.active_model.is_free(self.active_grid, x, y):
                 return "预测轨迹超出可行驶区域", 0.0
             if getattr(self, "use_lidar", True) and any(
-                (x - px) ** 2 + (y - py) ** 2 <= 0.65 ** 2
+                (x - px) ** 2 + (y - py) ** 2 <= clearance_squared
                 for px, py in self.scan_points
             ):
                 return "预测轨迹遇到激光障碍", 0.0
@@ -892,8 +989,8 @@ class NavigationBridge(Node):
                 is False
             ):
                 raise ValueError("园区底图尚未与实车 RTK/SLAM 坐标配准；请先完成地图配准，再用于实车导航")
-            if project["clearance_m"] < 0.65:
-                raise ValueError("导航所需安全边距至少 0.65 米（包含车身半径）")
+            if project["clearance_m"] < self.minimum_clearance_m:
+                raise ValueError(f"导航所需安全边距至少 {self.minimum_clearance_m:.2f} 米（包含车身半径）")
             model, grid = source_model.navigation_map(project)
             if not (grid == 0).any():
                 raise ValueError("没有可行驶栅格，请检查可行驶区域、禁行区和安全边距")
